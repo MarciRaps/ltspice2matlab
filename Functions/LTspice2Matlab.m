@@ -79,6 +79,7 @@ function raw_data = LTspice2Matlab( filename, varargin )
 %                                        corresponding to each row in variable_mat.
 %                  num_data_pnts:        Number of data points for each variable.
 %                  num_steps:            The number of steps for stepped simulations.
+%                  step_start_indices:   1-based sample indices where each stepped run starts.
 %                  variable_mat:         Double precision matrix with num_variables rows and num_data_pnts
 %                                        columns. This matrix contains node voltages (in Volts) and device
 %                                        currents (in Amps) for each variable and each time point listed in
@@ -108,9 +109,10 @@ function raw_data = LTspice2Matlab( filename, varargin )
 %                  param_name:           [Field returned for stepped DC Operating Point or Transfer Function
 %                                        Analysis only] The name of the stepped parameter.
 %
-%                  ** For stepped simulations that have been properly recognized as such, an additional
-%                     dimension is added to variable_mat and the time, frequency, source or param vector,
-%                     respectively.
+%                  ** For stepped simulations with equal-length runs, an additional dimension is added to
+%                     variable_mat and the time, frequency, source or param vector, respectively. If
+%                     transient or ASCII transient runs have unequal lengths, the samples remain in one
+%                     matrix/vector and step_start_indices identifies the beginning of each run.
 %
 %    ** Currently this function is able to import results from Transient Analysis (.tran), AC Analysis (.ac),
 %       DC Sweeps (.dc), Operating Point Analysis (.op), Transfer Function (.tf) and Noise (.noise)
@@ -526,12 +528,33 @@ function raw_data = LTspice2Matlab( filename, varargin )
                 end
 
                 raw_data.num_steps = num_steps;
-                % Reshape value matrix and time/source vector
                 mat_size = size(raw_data.variable_mat);
-                raw_data.variable_mat = reshape(raw_data.variable_mat, mat_size(1), mat_size(2) / num_steps, num_steps);
-                raw_data.time_vect = reshape(raw_data.time_vect, mat_size(2) / num_steps, num_steps).';
-                % Update num_data_pnts
-                raw_data.num_data_pnts = mat_size(2) / num_steps;
+                raw_data.step_start_indices = find( ...
+                    raw_data.time_vect == raw_data.time_vect(1));
+                if numel(raw_data.step_start_indices) ~= num_steps
+                    raw_data.step_start_indices = ...
+                        [1 find(diff(raw_data.time_vect) < 0.0) + 1];
+                end
+                if numel(raw_data.step_start_indices) ~= num_steps && ...
+                        mod(mat_size(2), num_steps) == 0
+                    points_per_step = mat_size(2) / num_steps;
+                    raw_data.step_start_indices = 1:points_per_step:mat_size(2);
+                end
+                if numel(raw_data.step_start_indices) ~= num_steps
+                    try fclose(fid); catch, end
+                    error('Could not identify all step boundaries in "%s".', filename);
+                end
+
+                step_lengths = diff([raw_data.step_start_indices mat_size(2) + 1]);
+                if all(step_lengths == step_lengths(1))
+                    raw_data.variable_mat = reshape( ...
+                        raw_data.variable_mat, mat_size(1), step_lengths(1), num_steps);
+                    raw_data.time_vect = reshape( ...
+                        raw_data.time_vect, step_lengths(1), num_steps).';
+                    raw_data.num_data_pnts = step_lengths(1);
+                else
+                    raw_data.num_data_pnts = mat_size(2);
+                end
             end
 
             % Rename time_vect and add source name for .dc simulations
@@ -667,12 +690,27 @@ function raw_data = LTspice2Matlab( filename, varargin )
                 % Stepped data starts with same start time/source value
                 num_steps = numel(find( raw_data.time_vect == raw_data.time_vect(1) ));
                 raw_data.num_steps = num_steps;
-                % Reshape value matrix and time/source vector
                 mat_size = size(raw_data.variable_mat);
-                raw_data.variable_mat = reshape(raw_data.variable_mat, mat_size(1), mat_size(2) / num_steps, num_steps);
-                raw_data.time_vect = reshape(raw_data.time_vect, mat_size(2) / num_steps, num_steps).';
-                % Update num_data_pnts
-                raw_data.num_data_pnts = mat_size(2) / num_steps;
+                raw_data.step_start_indices = find( ...
+                    raw_data.time_vect == raw_data.time_vect(1));
+                if numel(raw_data.step_start_indices) ~= num_steps
+                    raw_data.step_start_indices = ...
+                        [1 find(diff(raw_data.time_vect) < 0.0) + 1];
+                end
+                if numel(raw_data.step_start_indices) ~= num_steps
+                    try fclose(fid); catch, end
+                    error('Could not identify all step boundaries in "%s".', filename);
+                end
+                step_lengths = diff([raw_data.step_start_indices mat_size(2) + 1]);
+                if all(step_lengths == step_lengths(1))
+                    raw_data.variable_mat = reshape( ...
+                        raw_data.variable_mat, mat_size(1), step_lengths(1), num_steps);
+                    raw_data.time_vect = reshape( ...
+                        raw_data.time_vect, step_lengths(1), num_steps).';
+                    raw_data.num_data_pnts = step_lengths(1);
+                else
+                    raw_data.num_data_pnts = mat_size(2);
+                end
             end
 
             % Rename time_vect and add source name for .dc simulations
@@ -759,9 +797,27 @@ function raw_data = LTspice2Matlab( filename, varargin )
 
 
     % Deal with potential compression in Transient Analysis simulations
-    if strcmpi( simulation_type, '.tran' ) && ...       % Check to see if the time vector is monotonically increasing.
-            (isvector(raw_data.time_vect) && (min(diff(raw_data.time_vect)) < 0.0) || ...
-            ~isvector(raw_data.time_vect) && (min(min(diff(raw_data.time_vect, 1, 2))) < 0.0))
+    hasCompressedTime = false;
+    if strcmpi(simulation_type, '.tran')
+        if step_flag && isvector(raw_data.time_vect) && raw_data.num_steps > 1
+            step_ends = [raw_data.step_start_indices(2:end) - 1, ...
+                numel(raw_data.time_vect)];
+            for stepIndex = 1:raw_data.num_steps
+                step_start = raw_data.step_start_indices(stepIndex);
+                step_end = step_ends(stepIndex);
+                if step_end > step_start && ...
+                        any(diff(raw_data.time_vect(step_start:step_end)) < 0.0)
+                    hasCompressedTime = true;
+                    break;
+                end
+            end
+        elseif isvector(raw_data.time_vect)
+            hasCompressedTime = any(diff(raw_data.time_vect) < 0.0);
+        else
+            hasCompressedTime = any(any(diff(raw_data.time_vect, 1, 2) < 0.0));
+        end
+    end
+    if hasCompressedTime
 
         if downsamp_N ~= 1  % If we have already downsampled then we can't uncompress.
             raw_data.time_vect = abs(raw_data.time_vect);
